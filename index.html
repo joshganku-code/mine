@@ -1,0 +1,314 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Mini Block World</title>
+  <style>
+    :root {
+      color-scheme: dark;
+      font-family: Inter, system-ui, sans-serif;
+    }
+    body {
+      margin: 0;
+      background: #121212;
+      color: #f5f5f5;
+      display: grid;
+      place-items: center;
+      min-height: 100vh;
+      gap: 0.75rem;
+      padding: 1rem;
+    }
+    h1 { margin: 0; font-size: 1.4rem; }
+    .hud {
+      width: min(95vw, 700px);
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 0.5rem;
+      flex-wrap: wrap;
+      font-size: 0.95rem;
+    }
+    .legend {
+      display: flex;
+      gap: 0.5rem;
+      flex-wrap: wrap;
+    }
+    .chip {
+      border: 1px solid #333;
+      border-radius: 999px;
+      padding: 0.2rem 0.6rem;
+      background: #1d1d1d;
+    }
+    canvas {
+      width: min(95vw, 700px);
+      aspect-ratio: 1.6;
+      border: 2px solid #3a3a3a;
+      border-radius: 10px;
+      background: #87ceeb;
+      image-rendering: pixelated;
+    }
+    .tip { opacity: 0.85; font-size: 0.9rem; }
+  </style>
+</head>
+<body>
+  <h1>Mini Block World</h1>
+  <div class="hud">
+    <div id="status">Loading…</div>
+    <div id="rating" class="chip">Rating: Newcomer</div>
+    <div class="legend">
+      <div class="chip">Move: ⬅️➡️ / A D</div>
+      <div class="chip">Jump: Space / W / ⬆️</div>
+      <div class="chip">Break: Left Click</div>
+      <div class="chip">Place: Right Click</div>
+      <div class="chip">Pick block: 1 Dirt 2 Stone 3 Wood</div>
+    </div>
+  </div>
+  <canvas id="game" width="640" height="400"></canvas>
+  <div class="tip">Collect resources by breaking blocks and place them anywhere reachable.</div>
+
+  <script>
+    const canvas = document.getElementById('game');
+    const ctx = canvas.getContext('2d');
+    const statusEl = document.getElementById('status');
+
+    const TILE = 20;
+    const COLS = canvas.width / TILE;
+    const ROWS = canvas.height / TILE;
+    const GRAVITY = 0.55;
+
+    const BLOCKS = {
+      air: 0,
+      dirt: 1,
+      grass: 2,
+      stone: 3,
+      wood: 4,
+      leaves: 5
+    };
+
+    const COLORS = {
+      [BLOCKS.air]: 'transparent',
+      [BLOCKS.dirt]: '#8b5a2b',
+      [BLOCKS.grass]: '#3b9e3b',
+      [BLOCKS.stone]: '#888',
+      [BLOCKS.wood]: '#7a4f2b',
+      [BLOCKS.leaves]: '#2f7a36'
+    };
+
+    const placeable = [BLOCKS.dirt, BLOCKS.stone, BLOCKS.wood];
+    let selected = BLOCKS.dirt;
+
+    const world = Array.from({ length: ROWS }, () => Array(COLS).fill(BLOCKS.air));
+
+    function makeWorld() {
+      const base = Math.floor(ROWS * 0.65);
+      for (let x = 0; x < COLS; x++) {
+        const hill = Math.sin(x * 0.35) * 2 + Math.sin(x * 0.11) * 1.5;
+        const h = base + Math.floor(hill);
+        for (let y = h; y < ROWS; y++) {
+          if (y === h) world[y][x] = BLOCKS.grass;
+          else if (y < h + 3) world[y][x] = BLOCKS.dirt;
+          else world[y][x] = BLOCKS.stone;
+        }
+      }
+
+      for (let t = 0; t < 4; t++) {
+        const tx = 3 + Math.floor(Math.random() * (COLS - 6));
+        const groundY = world.findIndex((row) => row[tx] !== BLOCKS.air);
+        if (groundY < 3) continue;
+        for (let i = 1; i <= 3; i++) world[groundY - i][tx] = BLOCKS.wood;
+        for (let lx = -2; lx <= 2; lx++) {
+          for (let ly = -5; ly <= -2; ly++) {
+            if (Math.abs(lx) + Math.abs(ly + 3) < 4 && world[groundY + ly]?.[tx + lx] === BLOCKS.air) {
+              world[groundY + ly][tx + lx] = BLOCKS.leaves;
+            }
+          }
+        }
+      }
+    }
+
+    makeWorld();
+
+    const player = {
+      x: 8 * TILE,
+      y: 2 * TILE,
+      w: 14,
+      h: 18,
+      vx: 0,
+      vy: 0,
+      speed: 2.3,
+      jump: -8.8,
+      onGround: false,
+      inv: { [BLOCKS.dirt]: 0, [BLOCKS.stone]: 0, [BLOCKS.wood]: 0 },
+      stats: { mined: 0, placed: 0, jumps: 0, falls: 0 }
+    };
+
+    const keys = {};
+    addEventListener('keydown', (e) => {
+      keys[e.key.toLowerCase()] = true;
+      if (e.key === '1') selected = BLOCKS.dirt;
+      if (e.key === '2') selected = BLOCKS.stone;
+      if (e.key === '3') selected = BLOCKS.wood;
+    });
+    addEventListener('keyup', (e) => keys[e.key.toLowerCase()] = false);
+
+    function isSolid(block) {
+      return block !== BLOCKS.air;
+    }
+
+    function tileAt(px, py) {
+      const tx = Math.floor(px / TILE);
+      const ty = Math.floor(py / TILE);
+      if (tx < 0 || tx >= COLS || ty < 0 || ty >= ROWS) return BLOCKS.stone;
+      return world[ty][tx];
+    }
+
+    function setTile(tx, ty, block) {
+      if (tx < 0 || tx >= COLS || ty < 0 || ty >= ROWS) return;
+      world[ty][tx] = block;
+    }
+
+    function collides(x, y, w, h) {
+      const points = [
+        [x, y],
+        [x + w, y],
+        [x, y + h],
+        [x + w, y + h]
+      ];
+      return points.some(([px, py]) => isSolid(tileAt(px, py)));
+    }
+
+    function updatePlayer() {
+      const left = keys['a'] || keys['arrowleft'];
+      const right = keys['d'] || keys['arrowright'];
+      const jump = keys[' '] || keys['w'] || keys['arrowup'];
+
+      player.vx = (right ? 1 : 0) - (left ? 1 : 0);
+      player.vx *= player.speed;
+
+      player.vy += GRAVITY;
+      if (jump && player.onGround) {
+        player.vy = player.jump;
+        player.onGround = false;
+        player.stats.jumps++;
+      }
+
+      let nextX = player.x + player.vx;
+      if (!collides(nextX, player.y, player.w, player.h)) {
+        player.x = nextX;
+      }
+
+      let nextY = player.y + player.vy;
+      if (!collides(player.x, nextY, player.w, player.h)) {
+        player.y = nextY;
+        player.onGround = false;
+      } else {
+        if (player.vy > 0) player.onGround = true;
+        player.vy = 0;
+      }
+
+      player.x = Math.max(0, Math.min(canvas.width - player.w, player.x));
+      if (player.y > canvas.height) {
+        player.x = 8 * TILE;
+        player.y = 2 * TILE;
+        player.vy = 0;
+        player.stats.falls++;
+      }
+    }
+
+    function drawWorld() {
+      for (let y = 0; y < ROWS; y++) {
+        for (let x = 0; x < COLS; x++) {
+          const block = world[y][x];
+          if (block === BLOCKS.air) continue;
+          ctx.fillStyle = COLORS[block];
+          ctx.fillRect(x * TILE, y * TILE, TILE, TILE);
+          ctx.fillStyle = '#00000025';
+          ctx.fillRect(x * TILE, y * TILE, TILE, 2);
+        }
+      }
+    }
+
+    function drawPlayer() {
+      ctx.fillStyle = '#f6c177';
+      ctx.fillRect(player.x, player.y, player.w, player.h);
+      ctx.fillStyle = '#2d2d2d';
+      ctx.fillRect(player.x + 2, player.y + 5, 3, 3);
+      ctx.fillRect(player.x + 9, player.y + 5, 3, 3);
+    }
+
+    function getScore() {
+      return (player.stats.mined * 3) + (player.stats.placed * 5) + player.stats.jumps - (player.stats.falls * 10);
+    }
+
+    function getRating(score) {
+      if (score < 20) return 'Newcomer';
+      if (score < 60) return 'Crafter';
+      if (score < 120) return 'Builder';
+      if (score < 220) return 'Miner Pro';
+      return 'Block Master';
+    }
+
+    function refreshStatus() {
+      const name = selected === BLOCKS.dirt ? 'Dirt' : selected === BLOCKS.stone ? 'Stone' : 'Wood';
+      const score = getScore();
+      const rating = getRating(score);
+      const ratingEl = document.getElementById('rating');
+      statusEl.textContent = `Inventory — Dirt: ${player.inv[BLOCKS.dirt]} | Stone: ${player.inv[BLOCKS.stone]} | Wood: ${player.inv[BLOCKS.wood]} | Selected: ${name}`;
+      ratingEl.textContent = `Rating: ${rating} | Score: ${score} | Mined: ${player.stats.mined} | Placed: ${player.stats.placed} | Falls: ${player.stats.falls}`;
+    }
+
+    function canReach(tx, ty) {
+      const px = player.x + player.w / 2;
+      const py = player.y + player.h / 2;
+      const cx = tx * TILE + TILE / 2;
+      const cy = ty * TILE + TILE / 2;
+      const dist = Math.hypot(cx - px, cy - py);
+      return dist < TILE * 4.2;
+    }
+
+    canvas.addEventListener('contextmenu', (e) => e.preventDefault());
+    canvas.addEventListener('mousedown', (e) => {
+      const rect = canvas.getBoundingClientRect();
+      const tx = Math.floor((e.clientX - rect.left) * (canvas.width / rect.width) / TILE);
+      const ty = Math.floor((e.clientY - rect.top) * (canvas.height / rect.height) / TILE);
+      if (!canReach(tx, ty)) return;
+
+      const block = world[ty]?.[tx] ?? BLOCKS.air;
+      if (e.button === 0) {
+        if (block !== BLOCKS.air && block !== BLOCKS.grass && block !== BLOCKS.leaves) {
+          world[ty][tx] = BLOCKS.air;
+          player.stats.mined++;
+          if (block === BLOCKS.dirt) player.inv[BLOCKS.dirt]++;
+          if (block === BLOCKS.stone) player.inv[BLOCKS.stone]++;
+          if (block === BLOCKS.wood) player.inv[BLOCKS.wood]++;
+        }
+      }
+
+      if (e.button === 2) {
+        if (block === BLOCKS.air && player.inv[selected] > 0) {
+          const pxTile = Math.floor((player.x + player.w / 2) / TILE);
+          const pyTile = Math.floor((player.y + player.h / 2) / TILE);
+          if (!(tx === pxTile && ty === pyTile)) {
+            world[ty][tx] = selected;
+            player.inv[selected]--;
+            player.stats.placed++;
+          }
+        }
+      }
+      refreshStatus();
+    });
+
+    function gameLoop() {
+      updatePlayer();
+      ctx.clearRect(0, 0, canvas.width, canvas.height);
+      drawWorld();
+      drawPlayer();
+      refreshStatus();
+      requestAnimationFrame(gameLoop);
+    }
+
+    gameLoop();
+  </script>
+</body>
+</html>
